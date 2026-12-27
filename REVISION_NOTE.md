@@ -2,7 +2,7 @@
 
 - **Repository:** `https://github.com/Chukwunonso81/anambra-2023-xai-blockchain-audit-`
 - **Branch:** `main`
-- **Commit SHA:** `27510ac77c25c38a9bd8882196dc7b1fd6c13a9d`
+- **Commit SHA:** `facce1022fce62674c4836946db4827815c996a5`
 - **Submission Status:** Remediation v3 (post-cutoff submission; SHA updated to include per-row audit artifacts)
 
 ## 1. Scope Cleanup
@@ -19,4 +19,5 @@
 - `run_experiments.py`: Added `_extract_positive_class_shap` and `export_per_archetype_audit` and wired export at the end of `run_all_benchmarks()`.
 - `outputs/remediation/per_row_test_explanations.csv`: Saved per-row test predictions, detections, match decisions, and top positive SHAP attributions.
 - `outputs/remediation/archetype_explanation_audit.json`: Saved archetype summary counts, match rule, and non-null matching/non-matching test examples.
+
 
