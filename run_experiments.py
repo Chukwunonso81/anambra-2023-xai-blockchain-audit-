@@ -26,7 +26,11 @@ from sklearn.metrics import (
     average_precision_score, confusion_matrix, roc_curve, precision_recall_curve
 )
 
-warnings.filterwarnings("ignore")
+warnings.filterwarnings(
+    "ignore",
+    message=r"`sklearn\.utils\.parallel\.delayed` should be used.*",
+    category=UserWarning,
+)
 
 try:
     import shap
@@ -65,6 +69,34 @@ REASON_CODE_MAP = {
     "upload_delay_mins": "RC05",
     "is_night_upload": "RC05",
 }
+
+
+def _extract_positive_class_shap(shap_values, n_features: int | None = None) -> np.ndarray:
+    """Normalize SHAP output across SHAP and scikit-learn API versions."""
+    if hasattr(shap_values, "values"):
+        shap_values = shap_values.values
+
+    if isinstance(shap_values, (list, tuple)):
+        if len(shap_values) == 0:
+            return np.empty((0, n_features or 0), dtype=float)
+        shap_values = shap_values[1] if len(shap_values) > 1 else shap_values[0]
+
+    values = np.asarray(shap_values, dtype=float)
+    if values.ndim == 1:
+        values = values.reshape(1, -1)
+    elif values.ndim == 3:
+        if values.shape[-1] == 2:
+            values = values[:, :, 1]
+        elif values.shape[0] == 2:
+            values = values[1]
+
+    if n_features is not None and values.ndim == 2 and values.shape[1] != n_features:
+        raise ValueError(
+            f"SHAP output has {values.shape[1]} features; expected {n_features}"
+        )
+    if values.ndim != 2:
+        raise ValueError(f"Unsupported SHAP output shape: {values.shape}")
+    return values
 
 
 def extract_forensic_features(df: pd.DataFrame) -> pd.DataFrame:
@@ -251,8 +283,10 @@ class HybridElectoralXAIDetector:
 
     def explain_instances(self, X_eval: np.ndarray) -> list:
         if HAS_SHAP and self.explainer is not None:
-            sv = self.explainer.shap_values(X_eval)
-            pos_sv = sv[1] if isinstance(sv, list) else sv[:, :, 1]
+            pos_sv = _extract_positive_class_shap(
+                self.explainer.shap_values(X_eval),
+                n_features=X_eval.shape[1],
+            )
         else:
             pos_sv = np.zeros_like(X_eval, dtype=float)
             n_trees = len(self.rf.estimators_)
@@ -273,6 +307,132 @@ class HybridElectoralXAIDetector:
                             p_next = v_next[1] / max(1e-9, v_next.sum())
                             pos_sv[row_idx, feat] += (p_next - p_curr) / n_trees
         return [FEATURE_COLS[int(np.argmax(row))] for row in pos_sv]
+
+
+def export_per_archetype_audit(
+    test_df: pd.DataFrame | None = None,
+    X_test: np.ndarray | None = None,
+    hybrid: HybridElectoralXAIDetector | None = None,
+    hyb_pred: np.ndarray | None = None,
+    hyb_score: np.ndarray | None = None,
+    y_test: np.ndarray | None = None,
+) -> tuple[pd.DataFrame, dict]:
+    """Export row-level test explanations and a per-archetype audit summary."""
+    if test_df is None or X_test is None or hybrid is None:
+        df = generate_anambra_synthetic_dataset(seed=42, save_csv=False)
+        splitter = StratifiedShuffleSplit(n_splits=1, test_size=0.30, random_state=42)
+        train_idx, test_idx = next(splitter.split(df, df["anomaly_type"]))
+        train_df = df.iloc[train_idx].copy()
+        test_df = df.iloc[test_idx].copy()
+        X_train = train_df[FEATURE_COLS].values
+        y_train = train_df["is_anomaly"].values
+        X_test = test_df[FEATURE_COLS].values
+        hybrid = HybridElectoralXAIDetector(random_state=42, if_weight=0.35)
+        hybrid.fit(X_train, y_train)
+
+    y_test = (
+        test_df["is_anomaly"].to_numpy(dtype=int)
+        if y_test is None
+        else np.asarray(y_test, dtype=int)
+    )
+    hyb_score = (
+        hybrid.predict_scores(X_test)
+        if hyb_score is None
+        else np.asarray(hyb_score, dtype=float)
+    )
+    hyb_pred = (
+        (hyb_score >= RISK_THRESHOLD).astype(int)
+        if hyb_pred is None
+        else np.asarray(hyb_pred, dtype=int)
+    )
+
+    pos_shap = None
+    if HAS_SHAP and hybrid.explainer is not None:
+        pos_shap = _extract_positive_class_shap(
+            hybrid.explainer.shap_values(X_test),
+            n_features=X_test.shape[1],
+        )
+    else:
+        pos_shap = np.zeros_like(X_test, dtype=float)
+        n_trees = len(hybrid.rf.estimators_)
+        for tree in hybrid.rf.estimators_:
+            t = tree.tree_
+            node_indicator = tree.decision_path(X_test)
+            for row_idx in range(X_test.shape[0]):
+                path = node_indicator.indices[
+                    node_indicator.indptr[row_idx]:node_indicator.indptr[row_idx + 1]
+                ]
+                for step in range(len(path) - 1):
+                    curr_n, next_n = path[step], path[step + 1]
+                    feat = t.feature[curr_n]
+                    if feat >= 0:
+                        v_curr = t.value[curr_n][0]
+                        p_curr = v_curr[1] / max(1e-9, v_curr.sum())
+                        v_next = t.value[next_n][0]
+                        p_next = v_next[1] / max(1e-9, v_next.sum())
+                        pos_shap[row_idx, feat] += (p_next - p_curr) / n_trees
+
+    top_feature_indices = np.argmax(pos_shap, axis=1)
+    top_features = [FEATURE_COLS[i] for i in top_feature_indices]
+    top_reason_codes = [REASON_CODE_MAP[f] for f in top_features]
+
+    per_row = test_df.reset_index(drop=True).copy()
+    per_row["actual_is_anomaly"] = y_test
+    per_row["hybrid_risk_score"] = hyb_score
+    per_row["hybrid_prediction"] = hyb_pred
+    per_row["top_positive_shap_feature"] = top_features
+    per_row["top_positive_shap_value"] = pos_shap[
+        np.arange(pos_shap.shape[0]), top_feature_indices
+    ]
+    per_row["reason_code"] = top_reason_codes
+    for i, feature in enumerate(FEATURE_COLS):
+        per_row[f"shap_{feature}"] = pos_shap[:, i]
+
+    audit = {}
+    ordered_archetypes = [
+        "CLEAN",
+        "A1_OVER_VOTING",
+        "A2_VOTE_PADDING",
+        "A3_VOID_INFLATION",
+        "A4_CLIENTELIST_SWING",
+        "A5_ROUNDED_DELAYED_SHEET",
+    ]
+    for archetype in ordered_archetypes:
+        mask = per_row["anomaly_type"].to_numpy() == archetype
+        archetype_rows = per_row.loc[mask]
+        detected_mask = archetype_rows["hybrid_prediction"].to_numpy() == 1
+        audit[archetype] = {
+            "row_count": int(mask.sum()),
+            "detected_count": int(detected_mask.sum()),
+            "detection_rate": float(detected_mask.mean()) if len(archetype_rows) else 0.0,
+            "top_reason_codes": {
+                code: int((archetype_rows["reason_code"].to_numpy() == code).sum())
+                for code in sorted(archetype_rows["reason_code"].unique())
+            },
+        }
+        if archetype != "CLEAN":
+            valid_codes = {
+                "A1_OVER_VOTING": {"RC01"},
+                "A2_VOTE_PADDING": {"RC02"},
+                "A3_VOID_INFLATION": {"RC03"},
+                "A4_CLIENTELIST_SWING": {"RC04"},
+                "A5_ROUNDED_DELAYED_SHEET": {"RC05"},
+            }[archetype]
+            detected_rows = archetype_rows.loc[detected_mask]
+            audit[archetype]["explanation_fidelity"] = (
+                float(detected_rows["reason_code"].isin(valid_codes).mean())
+                if len(detected_rows)
+                else 0.0
+            )
+
+    os.makedirs("outputs/remediation", exist_ok=True)
+    per_row.to_csv(
+        "outputs/remediation/per_row_test_explanations.csv",
+        index=False,
+    )
+    with open("outputs/remediation/archetype_explanation_audit.json", "w") as f:
+        json.dump(audit, f, indent=2)
+    return per_row, audit
 
 
 def benchmark_plain_hash_chain(df: pd.DataFrame) -> dict:
@@ -323,6 +483,7 @@ def run_all_benchmarks():
     class_recalls = {k: [] for k in expected_rc_by_class}
     class_fidelity = {k: [] for k in expected_rc_by_class}
     last_scores = {}
+    last_test_export = {}
 
     for seed in SEEDS:
         df = generate_anambra_synthetic_dataset(seed=seed, save_csv=(seed == 42))
@@ -396,6 +557,14 @@ def run_all_benchmarks():
                 "Random Forest": rf_score,
                 "Hybrid XAI (Proposed)": hyb_score,
                 "hyb_pred": hyb_pred,
+                "y_test": y_test,
+            }
+            last_test_export = {
+                "test_df": test_df,
+                "X_test": X_test,
+                "hybrid": hybrid,
+                "hyb_pred": hyb_pred,
+                "hyb_score": hyb_score,
                 "y_test": y_test,
             }
 
@@ -475,6 +644,14 @@ def run_all_benchmarks():
     plt.tight_layout()
     plt.savefig("results/figure_4_1_detection_evaluation.png", dpi=300)
     plt.close()
+    export_per_archetype_audit(
+        test_df=last_test_export["test_df"],
+        X_test=last_test_export["X_test"],
+        hybrid=last_test_export["hybrid"],
+        hyb_pred=last_test_export["hyb_pred"],
+        hyb_score=last_test_export["hyb_score"],
+        y_test=last_test_export["y_test"],
+    )
     print("Completed benchmark run and saved outputs to data/ and results/.")
 
 

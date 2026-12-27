@@ -1,0 +1,59 @@
+{
+  "CLEAN": {
+    "row_count": 1639,
+    "detected_count": 5,
+    "detection_rate": 0.003050640634533252,
+    "top_reason_codes": {
+      "RC02": 32,
+      "RC03": 14,
+      "RC04": 8,
+      "RC05": 1585
+    }
+  },
+  "A1_OVER_VOTING": {
+    "row_count": 16,
+    "detected_count": 10,
+    "detection_rate": 0.625,
+    "top_reason_codes": {
+      "RC01": 16
+    },
+    "explanation_fidelity": 1.0
+  },
+  "A2_VOTE_PADDING": {
+    "row_count": 16,
+    "detected_count": 14,
+    "detection_rate": 0.875,
+    "top_reason_codes": {
+      "RC02": 16
+    },
+    "explanation_fidelity": 1.0
+  },
+  "A3_VOID_INFLATION": {
+    "row_count": 15,
+    "detected_count": 15,
+    "detection_rate": 1.0,
+    "top_reason_codes": {
+      "RC03": 15
+    },
+    "explanation_fidelity": 1.0
+  },
+  "A4_CLIENTELIST_SWING": {
+    "row_count": 15,
+    "detected_count": 15,
+    "detection_rate": 1.0,
+    "top_reason_codes": {
+      "RC02": 1,
+      "RC04": 14
+    },
+    "explanation_fidelity": 0.9333333333333333
+  },
+  "A5_ROUNDED_DELAYED_SHEET": {
+    "row_count": 15,
+    "detected_count": 15,
+    "detection_rate": 1.0,
+    "top_reason_codes": {
+      "RC05": 15
+    },
+    "explanation_fidelity": 1.0
+  }
+}
